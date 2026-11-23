@@ -109,15 +109,12 @@ def _description(result):
 
 
 def _query_candidates(query):
-    """Full query first, then shorter fallbacks.
-
-    The pipeline sometimes sends a keyword list built from resume skills
-    (e.g. "Python SQL Excel Java Communication"). Google Jobs treats that as
-    one very narrow search and JSearch returns nothing, so we retry with the
-    first two terms and then the first term alone.
-    """
+    """Full query first, then shorter 2-word and 1-word fallbacks."""
     words = (query or "").split()
     candidates = [" ".join(words)]
+    if len(words) >= 3:
+        candidates.append(f"{words[0]} {words[-1]}")
+        candidates.append(" ".join(words[-2:]))
     if len(words) > 2:
         candidates.append(" ".join(words[:2]))
     if len(words) > 1:

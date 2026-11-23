@@ -536,7 +536,7 @@
 
               <div class="info-card edit-card" data-field="education">
                 <h3 class="card-section-title">Education <span class="field-status" data-status-for="education"></span></h3>
-                <p class="edit-card-hint">Used when a job requires a specific degree. Roles that require a college degree won’t match unless your degree is listed here.</p>
+                <p class="edit-card-hint">Evaluated alongside your skills and experience. Jobs without an education requirement match normally; roles requiring a higher degree than listed here receive a strong score penalty.</p>
                 <textarea class="text-input text-area" id="pf-education" rows="4" maxlength="20000"
                   placeholder="e.g. BS Information Technology, University of the Philippines (2021)"></textarea>
               </div>
@@ -821,6 +821,22 @@
               </div>
               <div class="breakdown-track">
                 <div class="breakdown-fill exp-fill" id="bd-exp-fill"></div>
+              </div>
+            </div>
+            <div class="breakdown-row">
+              <div class="breakdown-label-row">
+                <span class="breakdown-dim">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M22 10v6M2 10l10-5 10 5-10 5z" />
+                    <path d="M6 12v5c0 2 6 3 6 3s6-1 6-3v-5" />
+                  </svg>
+                  Education Match
+                </span>
+                <span class="breakdown-pct" id="bd-edu-pct">—</span>
+              </div>
+              <div class="breakdown-track">
+                <div class="breakdown-fill exp-fill" id="bd-edu-fill"></div>
               </div>
             </div>
             <div class="breakdown-row">

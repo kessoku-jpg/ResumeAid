@@ -386,6 +386,95 @@ def _build_occupation_profile_text_index():
 _OCCUPATION_PROFILE_SOC_CODES, _OCCUPATION_PROFILE_TEXT_EMBEDDINGS = _build_occupation_profile_text_index()
 
 
+_CENSUS_QUALIFIER_RE = re.compile(
+    r",|\band\b|\bor\b|\ball other\b|\bfirst-line\b|\bexcept\b|\bincluding\b|/",
+    re.IGNORECASE,
+)
+_PLURAL_ROLE_WORDS = {
+    "developers": "Developer",
+    "specialists": "Specialist",
+    "analysts": "Analyst",
+    "representatives": "Representative",
+    "engineers": "Engineer",
+    "managers": "Manager",
+    "clerks": "Clerk",
+    "technicians": "Technician",
+    "nurses": "Nurse",
+    "accountants": "Accountant",
+    "auditors": "Auditor",
+    "designers": "Designer",
+    "programmers": "Programmer",
+    "administrators": "Administrator",
+    "architects": "Architect",
+    "coordinators": "Coordinator",
+    "assistants": "Assistant",
+    "officers": "Officer",
+    "supervisors": "Supervisor",
+    "operators": "Operator",
+    "workers": "Worker",
+    "teachers": "Teacher",
+    "instructors": "Instructor",
+    "directors": "Director",
+    "consultants": "Consultant",
+    "scientists": "Scientist",
+    "keyers": "Encoder",
+}
+
+
+def _singularize_job_title(title: str) -> str:
+    """Converts O*NET plural occupation titles ('Software Developers') into singular search queries."""
+    words = title.strip().split()
+    if not words:
+        return title
+    last_lower = words[-1].lower()
+    if last_lower in _PLURAL_ROLE_WORDS:
+        words[-1] = _PLURAL_ROLE_WORDS[last_lower]
+    return " ".join(words)
+
+
+def _select_searchable_title(soc_code: str, query_embedding) -> str:
+    """
+    Two-stage semantic title selection:
+    Once Stage 1 identifies the O*NET SOC occupation, Stage 2 selects a
+    concise, real-world singular job title from that occupation so external
+    job board search bars aren't fed verbose census category names like
+    'Bookkeeping, Accounting, and Auditing Clerks'.
+    """
+    profile = OCCUPATION_PROFILES.get(soc_code, {})
+    official = profile.get("title", "")
+    clean_official = _singularize_job_title(official)
+    official_words = clean_official.split()
+
+    # If the official title is already a clean 1-2 word industry title
+    # (e.g. "Software Developer", "Graphic Designer", "Civil Engineer"), use it.
+    if (
+        1 <= len(official_words) <= 2
+        and not _CENSUS_QUALIFIER_RE.search(clean_official)
+        and "keyers" not in official.lower()
+    ):
+        return clean_official
+
+    # Otherwise, rank concise (2-3 word) real-world alternate titles for this SOC
+    # against the resume embedding and pick the closest one.
+    if _OCCUPATION_TITLE_EMBEDDINGS is not None:
+        candidate_idxs = [
+            i for i, (t, s) in enumerate(_OCCUPATION_TITLE_ENTRIES)
+            if s == soc_code
+            and "(" not in t
+            and not _CENSUS_QUALIFIER_RE.search(t)
+            and 2 <= len(t.split()) <= 3
+        ]
+        if candidate_idxs:
+            sims = util.cos_sim(query_embedding, _OCCUPATION_TITLE_EMBEDDINGS[candidate_idxs])[0]
+            best_local = int(sims.argmax())
+            best_alt = _OCCUPATION_TITLE_ENTRIES[candidate_idxs[best_local]][0]
+            return _singularize_job_title(best_alt)
+
+    # Fallback: strip anything after a comma and singularize
+    short_official = official.split(",")[0].strip()
+    return _singularize_job_title(short_official)
+
+
 def rank_occupations_for_resume(parsed_resume, k=5):
     """Top-k O*NET occupations for a resume as [(soc_code, title, cosine_score)]."""
     if _OCCUPATION_PROFILE_TEXT_EMBEDDINGS is None:
@@ -406,14 +495,29 @@ def rank_occupations_for_resume(parsed_resume, k=5):
 
 
 def infer_job_title(parsed_resume):
-    """Infers the most likely job title to search for based on resume content."""
-    ranked = rank_occupations_for_resume(parsed_resume, k=1)
-    if not ranked:
+    """
+    Infers the most likely job title to search for based on resume content.
+    Uses 2-stage semantic inference:
+      1. Matches full resume vector against O*NET occupation profiles (SOC).
+      2. Selects the closest concise real-world job title within that SOC.
+    """
+    if _OCCUPATION_PROFILE_TEXT_EMBEDDINGS is None:
         return None
-    _soc_code, title, best_score = ranked[0]
+
+    resume_segments = build_resume_segments(parsed_resume)
+    if not resume_segments:
+        return None
+
+    query_embedding = model.encode(". ".join(resume_segments), convert_to_tensor=True)
+    similarities = util.cos_sim(query_embedding, _OCCUPATION_PROFILE_TEXT_EMBEDDINGS)[0]
+    best_idx = int(similarities.argmax())
+    best_score = float(similarities[best_idx].item())
     if best_score < JOB_TITLE_INFERENCE_THRESHOLD:
         return None
-    return title, best_score
+
+    soc_code = _OCCUPATION_PROFILE_SOC_CODES[best_idx]
+    searchable_title = _select_searchable_title(soc_code, query_embedding)
+    return searchable_title, best_score
 
 
 def expand_job_description_with_occupation(job_title, job_description):
@@ -447,10 +551,15 @@ def _is_noise_segment(segment):
 
 
 # =======================================================================
-# EDUCATION QUALIFICATION CHECK
-# Jobs that explicitly require a certain degree (e.g. College Graduate /
-# Bachelor's) only match if the resume meets that education level, and
-# only those jobs include the resume's Education section in scoring.
+# EDUCATION QUALIFICATION & PENALTY COMPUTATION
+# - If a job listing does NOT specify an education level (EDU_NONE), it is
+#   included normally with no penalty (multiplier = 1.0).
+# - If a job listing requires a higher education level than the resume has
+#   (req_edu_level > resume_edu_level), the job is STILL included in matches
+#   (never hard-excluded), but its final match percentage is drastically
+#   reduced by EDU_DEFICIT_DECAY ** (req_edu_level - resume_edu_level).
+# - The candidate's Education section is always included in semantic and
+#   ontology matching so their degree/field of study informs every match.
 # =======================================================================
 
 EDU_NONE = 0
@@ -458,6 +567,21 @@ EDU_HIGH_SCHOOL = 1
 EDU_VOCATIONAL_OR_UNDERGRAD = 2
 EDU_BACHELOR = 3
 EDU_POSTGRAD = 4
+
+# Multiplicative decay per education level deficit (delta = req_level - resume_level):
+#   delta = 1 -> 0.45x (-55.0% reduction)
+#   delta = 2 -> 0.2025x (-79.8% reduction)
+#   delta = 3 -> 0.0911x (-90.9% reduction)
+#   delta = 4 -> 0.0410x (-95.9% reduction)
+EDU_DEFICIT_DECAY = 0.45
+
+# Holistic Resume Matching Pillar Weights (sum = 1.00):
+# Balances the whole resume across Requirements, Experience, Skills, Education, and Role Title.
+HOLISTIC_WEIGHT_REQUIREMENTS = 0.35
+HOLISTIC_WEIGHT_EXPERIENCE = 0.25
+HOLISTIC_WEIGHT_SKILLS = 0.20
+HOLISTIC_WEIGHT_EDUCATION = 0.12
+HOLISTIC_WEIGHT_TITLE = 0.08
 
 EDU_LABELS = {
     EDU_NONE: None,
@@ -607,8 +731,21 @@ def _extract_education_segments(parsed_resume):
     return segments
 
 
-def _resume_text_lines(parsed_resume, include_education=False):
-    """Experience / other free-text section lines (everything except the skills list)."""
+def _extract_experience_segments(parsed_resume):
+    """Returns cleaned lines/bullets from the resume's Experience section."""
+    exp_text = (parsed_resume.get("experience") or "").strip()
+    if not exp_text:
+        return []
+    segments = []
+    for line in exp_text.split("\n"):
+        line = line.strip(" -\t•")
+        if line and len(line) > 3 and not _is_noise_segment(line):
+            segments.append(line)
+    return segments
+
+
+def _resume_text_lines(parsed_resume, include_education=True):
+    """Experience, education, and other free-text section lines (everything except the skills list)."""
     text_blocks = []
     if parsed_resume.get("experience"):
         text_blocks.append(parsed_resume["experience"])
@@ -629,8 +766,8 @@ def _resume_text_lines(parsed_resume, include_education=False):
     return lines
 
 
-def build_resume_segments(parsed_resume, include_education=False):
-    """Extracts resume segments for matching from explicit skills and full sentences."""
+def build_resume_segments(parsed_resume, include_education=True):
+    """Extracts resume segments for matching from explicit skills, experience, education, and other sections."""
     segments = []
 
     explicit_skills = parsed_resume.get("explicit_skills")
@@ -667,64 +804,62 @@ _JD_EMBEDDINGS_CACHE = {}
 
 def precompute_resume_embeddings(parsed_resume):
     """
-    Pre-computes all Sentence-BERT embeddings for a parsed resume once.
-    This turns matching from O(N) redundant encodes into an O(1) one-time encode,
-    speeding up job ranking by up to 70-85%.
+    Pre-computes all Sentence-BERT embeddings for a parsed resume once across
+    every resume pillar (Skills, Experience, Education, Holistic Segments, and O*NET Ontology).
     """
-    import torch
-
-    resume_segments = build_resume_segments(parsed_resume, include_education=False)
-    segment_embeddings = model.encode(resume_segments, convert_to_tensor=True) if resume_segments else None
-
-    # Pre-compute education segment embeddings so jobs that require a degree
-    # can include education in semantic scoring without re-encoding the rest.
-    edu_segments = _extract_education_segments(parsed_resume)
-    if edu_segments:
-        edu_seg_emb = model.encode(edu_segments, convert_to_tensor=True)
-        resume_segments_with_edu = resume_segments + edu_segments
-        segment_embeddings_with_edu = (
-            torch.cat([segment_embeddings, edu_seg_emb], dim=0)
-            if segment_embeddings is not None else edu_seg_emb
-        )
-    else:
-        resume_segments_with_edu = resume_segments
-        segment_embeddings_with_edu = segment_embeddings
+    resume_segments_with_edu = build_resume_segments(parsed_resume, include_education=True)
+    segment_embeddings_with_edu = (
+        model.encode(resume_segments_with_edu, convert_to_tensor=True)
+        if resume_segments_with_edu else None
+    )
 
     edu_level, edu_label = detect_resume_education_level(parsed_resume)
+    edu_text = (parsed_resume.get("education") or "").strip()
+    edu_segments = _extract_education_segments(parsed_resume)
+    edu_emb = model.encode(edu_text, convert_to_tensor=True) if edu_text else None
+    edu_line_embs = model.encode(edu_segments, convert_to_tensor=True) if edu_segments else None
 
     explicit_skills = parsed_resume.get("explicit_skills")
     if explicit_skills is None:
         explicit_skills = parsed_resume.get("skills", [])
 
     skills_emb = None
+    skill_seg_embs = None
     if explicit_skills:
-        expanded = expand_skills_with_categories(explicit_skills)
-        skills_text = ", ".join(expanded)
-        skills_emb = model.encode(skills_text, convert_to_tensor=True)
+        expanded = [s for s in expand_skills_with_categories(explicit_skills) if not _is_noise_segment(s)]
+        if expanded:
+            skills_text = ", ".join(expanded)
+            skills_emb = model.encode(skills_text, convert_to_tensor=True)
+            skill_seg_embs = model.encode(expanded, convert_to_tensor=True)
 
     experience = (parsed_resume.get("experience") or "").strip()
-    exp_emb = None
-    if experience:
-        exp_emb = model.encode(experience, convert_to_tensor=True)
+    exp_segments = _extract_experience_segments(parsed_resume)
+    exp_emb = model.encode(experience, convert_to_tensor=True) if experience else None
+    exp_line_embs = model.encode(exp_segments, convert_to_tensor=True) if exp_segments else None
 
     resume_text_emb = None
-    if resume_segments:
-        resume_text = ". ".join(resume_segments)
+    if resume_segments_with_edu:
+        resume_text = ". ".join(resume_segments_with_edu)
         resume_text_emb = model.encode(resume_text, convert_to_tensor=True)
 
     return {
-        "resume_segments": resume_segments,
-        "segment_embeddings": segment_embeddings,
+        "resume_segments": resume_segments_with_edu,
+        "segment_embeddings": segment_embeddings_with_edu,
         "resume_segments_with_edu": resume_segments_with_edu,
         "segment_embeddings_with_edu": segment_embeddings_with_edu,
         "edu_level": edu_level,
         "edu_label": edu_label,
+        "edu_text": edu_text,
+        "edu_emb": edu_emb,
+        "edu_line_embs": edu_line_embs,
         "skills": explicit_skills,
         "skills_emb": skills_emb,
+        "skill_seg_embs": skill_seg_embs,
         "experience": experience,
         "exp_emb": exp_emb,
+        "exp_line_embs": exp_line_embs,
         "resume_text_emb": resume_text_emb,
-        "ontology_concepts": extract_resume_concepts(parsed_resume),
+        "ontology_concepts": extract_resume_concepts(parsed_resume, include_education=True),
     }
 
 
@@ -739,11 +874,29 @@ def _get_requirement_embeddings(requirements):
     return requirement_embeddings
 
 
+def _requirement_coverage_score(requirement_embeddings, target_embeddings) -> float:
+    """
+    Computes how well a set of resume section embeddings covers the job's requirements.
+    Uses 0.65 * mean(best_per_req) + 0.35 * top3_mean(best_per_req) so single-word
+    hits cannot spike the score while strong core matches are rewarded.
+    """
+    if requirement_embeddings is None or target_embeddings is None:
+        return 0.0
+    grid = util.cos_sim(requirement_embeddings, target_embeddings)
+    best_per_req = grid.max(dim=1).values
+    mean_score = best_per_req.mean().item()
+    top_k = min(3, int(best_per_req.numel()))
+    top_k_score = best_per_req.topk(top_k).values.mean().item()
+    blended = 0.65 * mean_score + 0.35 * top_k_score
+    return round(max(0.0, min(100.0, blended * 100.0)), 1)
+
+
 def compute_semantic_match_score(resume_segments, job_description, return_details=False,
                                  precomputed_segment_embeddings=None):
     """
-    Computes semantic match score using Sentence-BERT embeddings.
-    Accepts precomputed_segment_embeddings to avoid re-encoding resume segments.
+    Computes granular requirement-to-resume semantic match score using Sentence-BERT.
+    Aggregates requirement scores via 0.65 * mean + 0.35 * top_3_mean to prevent
+    a single keyword overlap from inflating the overall requirement match.
     """
     requirements = split_into_requirements(job_description)
     if not requirements or (not resume_segments and precomputed_segment_embeddings is None):
@@ -761,8 +914,9 @@ def compute_semantic_match_score(resume_segments, job_description, return_detail
     best_segment_idx_per_requirement = similarity_grid.argmax(dim=1)
 
     average_score = best_per_requirement.mean().item()
-    peak_score = best_per_requirement.max().item()
-    blended_score = (average_score + peak_score) / 2
+    top_k = min(3, int(best_per_requirement.numel()))
+    top_k_score = best_per_requirement.topk(top_k).values.mean().item()
+    blended_score = 0.65 * average_score + 0.35 * top_k_score
 
     percentage = round(max(0, min(100, blended_score * 100)), 1)
 
@@ -989,8 +1143,8 @@ def extract_ontology_concepts(texts, embeddings=None, weight=1.0):
     return concepts
 
 
-def extract_resume_concepts(parsed_resume, include_education=False):
-    """Resume -> tree concepts, from the skills list and from experience lines."""
+def extract_resume_concepts(parsed_resume, include_education=True):
+    """Resume -> tree concepts, from the skills list, experience lines, and education lines."""
     concepts = {}
     if not SKILL_TREE_NODES:
         return concepts
@@ -1117,11 +1271,79 @@ def _ontology_comment(links):
 
 
 # =======================================================================
-# LAYER 3: EXPLANATION — cosmetic only. Never feeds the score.
+# LAYER 3: HOLISTIC MULTI-PILLAR SCORING, EDUCATION PENALTY & EXPLANATION
 # =======================================================================
 
-def generate_match_comment(score, resume_skills, job_description):
-    """Generates a human-readable explanation for the match score."""
+def compute_education_evaluation(parsed_resume, req_edu_level, req_edu_label, jd_emb,
+                                 precomputed_resume=None) -> dict[str, object]:
+    """
+    Evaluates education across two dimensions:
+      1. Academic field semantic relevance (edu_field_sim, 0-100): cosine similarity
+         between the resume's education text/lines and the job description.
+      2. Qualification level satisfaction & penalty multiplier (edu_multiplier, 0-1):
+         - If req_edu_level == 0 (job does not specify an education level):
+           included normally with edu_multiplier = 1.0 (no penalty).
+         - If req_edu_level > 0 and res_edu_level >= req_edu_level:
+           candidate meets/exceeds required education -> edu_multiplier = 1.0.
+         - If req_edu_level > res_edu_level (deficit = req_edu_level - res_edu_level >= 1):
+           job is still included in matches, but receives a drastic multiplicative
+           penalty: edu_multiplier = EDU_DEFICIT_DECAY ** deficit (0.45^deficit).
+    """
+    if precomputed_resume:
+        res_edu_level = int(precomputed_resume.get("edu_level") or 0)
+        res_edu_label = precomputed_resume.get("edu_label")
+        edu_emb = precomputed_resume.get("edu_emb")
+        edu_line_embs = precomputed_resume.get("edu_line_embs")
+    else:
+        res_edu_level, res_edu_label = detect_resume_education_level(parsed_resume)
+        edu_text = (parsed_resume.get("education") or "").strip()
+        edu_segments = _extract_education_segments(parsed_resume)
+        edu_emb = model.encode(edu_text, convert_to_tensor=True) if edu_text else None
+        edu_line_embs = model.encode(edu_segments, convert_to_tensor=True) if edu_segments else None
+
+    edu_field_sim = 0.0
+    if edu_emb is not None and jd_emb is not None:
+        doc_sim = max(0.0, min(100.0, util.cos_sim(edu_emb, jd_emb).item() * 100.0))
+        if edu_line_embs is not None:
+            line_sim = max(0.0, min(100.0, util.cos_sim(edu_line_embs, jd_emb).max().item() * 100.0))
+            edu_field_sim = round(0.50 * doc_sim + 0.50 * line_sim, 1)
+        else:
+            edu_field_sim = round(doc_sim, 1)
+
+    if req_edu_level == EDU_NONE:
+        education_qualified = True
+        edu_deficit = 0
+        edu_multiplier = 1.0
+        education_score = round(0.40 * 100.0 + 0.60 * edu_field_sim, 1) if edu_emb is not None else 60.0
+    elif res_edu_level >= req_edu_level:
+        education_qualified = True
+        edu_deficit = 0
+        edu_multiplier = 1.0
+        education_score = round(0.45 * 100.0 + 0.55 * edu_field_sim, 1)
+    else:
+        education_qualified = False
+        edu_deficit = int(req_edu_level - res_edu_level)
+        edu_multiplier = round(EDU_DEFICIT_DECAY ** edu_deficit, 4)
+        base_edu = (0.30 * 100.0 + 0.70 * edu_field_sim) if edu_emb is not None else 25.0
+        education_score = round(max(0.0, min(100.0, base_edu * edu_multiplier)), 1)
+
+    edu_penalty_pct = round((1.0 - edu_multiplier) * 100.0, 1)
+    return {
+        "education_score": education_score,
+        "edu_field_sim": edu_field_sim,
+        "education_qualified": education_qualified,
+        "edu_deficit": edu_deficit,
+        "edu_multiplier": edu_multiplier,
+        "edu_penalty_pct": edu_penalty_pct,
+        "resume_edu_level": res_edu_level,
+        "resume_edu_label": res_edu_label,
+        "req_edu_level": req_edu_level,
+        "req_edu_label": req_edu_label,
+    }
+
+
+def generate_match_comment(score, resume_skills, job_description, edu_eval=None):
+    """Generates a human-readable explanation for the holistic match score and any education penalty."""
     matched_skills = [
         skill for skill in resume_skills
         if re.search(r'\b' + re.escape(skill.lower()) + r'\b', job_description.lower())
@@ -1130,25 +1352,42 @@ def generate_match_comment(score, resume_skills, job_description):
     if score >= 80:
         band_comment = "Strong match — this candidate's background aligns closely with the role."
     elif score >= 60:
-        band_comment = "Good match — solid overlap with several role requirements."
+        band_comment = "Good match — solid overlap across skills, experience, and qualifications."
     elif score >= 40:
         band_comment = "Partial match — some relevant background, but notable gaps remain."
     else:
-        band_comment = "Weak match — limited overlap with this role's requirements."
+        band_comment = "Weak match — limited overall alignment with this role's requirements."
+
+    edu_note = ""
+    if isinstance(edu_eval, dict) and not edu_eval.get("education_qualified", True):
+        req_lbl = edu_eval.get("req_edu_label") or "a higher degree"
+        res_lbl = edu_eval.get("resume_edu_label") or "no formal degree listed"
+        pen_pct = edu_eval.get("edu_penalty_pct") or 0.0
+        edu_note = (
+            f" Education requirement gap (-{pen_pct:.0f}% match penalty): "
+            f"role requires {req_lbl}, while resume shows {res_lbl}."
+        )
 
     if matched_skills:
         skills_note = f" Directly mentioned skills that match the listing: {', '.join(matched_skills)}."
     else:
         skills_note = ""
 
-    return band_comment + skills_note, matched_skills
+    return band_comment + edu_note + skills_note, matched_skills
 
 
 def compute_breakdown_scores(parsed_resume, job_description, job_title=None,
-                             precomputed_resume=None, precomputed_jd_emb=None) -> dict[str, object]:
+                             precomputed_resume=None, precomputed_jd_emb=None,
+                             req_edu_level=EDU_NONE, req_edu_label=None,
+                             requirement_score=None) -> dict[str, object]:
     """
-    Computes individual similarity scores for skills, experience, and title.
-    Reuses pre-computed resume and job embeddings to eliminate redundant encodes.
+    Computes holistic pillar scores across the entire resume:
+      - requirement_score (35%): Granular requirement-to-resume clause alignment
+      - experience_score  (25%): Full experience context + bullet-to-requirement coverage
+      - skills_score      (20%): Expanded O*NET skills profile + skill-to-requirement coverage
+      - education_score   (12%): Academic field relevance + qualification level fit
+      - title_score        (8%): Holistic resume alignment with target job title
+    Also returns the education qualification evaluation and penalty multiplier.
     """
     if precomputed_resume:
         skills = precomputed_resume.get("skills") or []
@@ -1172,44 +1411,110 @@ def compute_breakdown_scores(parsed_resume, job_description, job_title=None,
             if len(_JD_EMBEDDINGS_CACHE) < 2000:
                 _JD_EMBEDDINGS_CACHE[job_description] = jd_emb
 
-    # Skills score
-    if precomputed_resume and precomputed_resume.get("skills_emb") is not None:
-        skills_score = round(max(0, min(100, util.cos_sim(precomputed_resume["skills_emb"], jd_emb).item() * 100)), 1)
-    elif skills:
-        expanded = expand_skills_with_categories(skills)
-        skills_text = ", ".join(expanded)
-        skills_emb = model.encode(skills_text, convert_to_tensor=True)
-        skills_score = round(max(0, min(100, util.cos_sim(skills_emb, jd_emb).item() * 100)), 1)
+    requirements = split_into_requirements(job_description)
+    req_embs = _get_requirement_embeddings(requirements) if requirements else None
+
+    # 1. Requirement-to-Resume score (35% pillar)
+    if requirement_score is None:
+        segs = precomputed_resume["resume_segments_with_edu"] if precomputed_resume else build_resume_segments(parsed_resume, include_education=True)
+        seg_embs = precomputed_resume["segment_embeddings_with_edu"] if precomputed_resume else None
+        req_score_val = float(_extract_semantic_score(compute_semantic_match_score(
+            segs, job_description, precomputed_segment_embeddings=seg_embs
+        )))
+    else:
+        req_score_val = float(requirement_score)
+
+    # 2. Skills score (20% pillar): blends whole skills profile + per-skill requirement coverage
+    skills_emb = precomputed_resume.get("skills_emb") if precomputed_resume else None
+    skill_seg_embs = precomputed_resume.get("skill_seg_embs") if precomputed_resume else None
+    if skills_emb is None and skills:
+        expanded = [s for s in expand_skills_with_categories(skills) if not _is_noise_segment(s)]
+        if expanded:
+            skills_emb = model.encode(", ".join(expanded), convert_to_tensor=True)
+            skill_seg_embs = model.encode(expanded, convert_to_tensor=True)
+    if skills_emb is not None:
+        skills_doc_sim = max(0.0, min(100.0, util.cos_sim(skills_emb, jd_emb).item() * 100.0))
+        skills_req_sim = _requirement_coverage_score(req_embs, skill_seg_embs) if skill_seg_embs is not None else skills_doc_sim
+        skills_score = round(0.45 * skills_doc_sim + 0.55 * skills_req_sim, 1)
     else:
         skills_score = 0.0
 
-    # Experience score — reusing the SAME jd_emb!
-    if precomputed_resume and precomputed_resume.get("exp_emb") is not None:
-        experience_score = round(max(0, min(100, util.cos_sim(precomputed_resume["exp_emb"], jd_emb).item() * 100)), 1)
-    elif experience:
+    # 3. Experience score (25% pillar): blends full experience context + bullet-level requirement coverage
+    exp_emb = precomputed_resume.get("exp_emb") if precomputed_resume else None
+    exp_line_embs = precomputed_resume.get("exp_line_embs") if precomputed_resume else None
+    if exp_emb is None and experience:
         exp_emb = model.encode(experience, convert_to_tensor=True)
-        experience_score = round(max(0, min(100, util.cos_sim(exp_emb, jd_emb).item() * 100)), 1)
+        exp_segs = _extract_experience_segments(parsed_resume)
+        exp_line_embs = model.encode(exp_segs, convert_to_tensor=True) if exp_segs else None
+    if exp_emb is not None:
+        exp_doc_sim = max(0.0, min(100.0, util.cos_sim(exp_emb, jd_emb).item() * 100.0))
+        exp_req_sim = _requirement_coverage_score(req_embs, exp_line_embs) if exp_line_embs is not None else exp_doc_sim
+        experience_score = round(0.45 * exp_doc_sim + 0.55 * exp_req_sim, 1)
     else:
         experience_score = 0.0
 
-    # Title score
+    # 4. Education score & qualification penalty evaluation (12% pillar + deficit multiplier)
+    edu_eval = compute_education_evaluation(
+        parsed_resume, req_edu_level, req_edu_label, jd_emb, precomputed_resume=precomputed_resume
+    )
+    education_score = float(edu_eval["education_score"])  # type: ignore[arg-type]
+
+    # 5. Role Title score (8% pillar)
     title_score = 0.0
     if job_title:
         title_emb = model.encode(job_title, convert_to_tensor=True)
         if precomputed_resume and precomputed_resume.get("resume_text_emb") is not None:
             title_score = round(max(0, min(100, util.cos_sim(precomputed_resume["resume_text_emb"], title_emb).item() * 100)), 1)
         else:
-            resume_segments = build_resume_segments(parsed_resume)
+            resume_segments = build_resume_segments(parsed_resume, include_education=True)
             if resume_segments:
                 resume_text = ". ".join(resume_segments)
                 resume_emb = model.encode(resume_text, convert_to_tensor=True)
                 title_score = round(max(0, min(100, util.cos_sim(resume_emb, title_emb).item() * 100)), 1)
 
+    # Combine all 5 resume pillars into the Holistic SBERT Semantic Score
+    if job_title:
+        holistic_semantic_score = round(
+            HOLISTIC_WEIGHT_REQUIREMENTS * req_score_val
+            + HOLISTIC_WEIGHT_EXPERIENCE * experience_score
+            + HOLISTIC_WEIGHT_SKILLS * skills_score
+            + HOLISTIC_WEIGHT_EDUCATION * education_score
+            + HOLISTIC_WEIGHT_TITLE * title_score,
+            1,
+        )
+    else:
+        non_title_total = (
+            HOLISTIC_WEIGHT_REQUIREMENTS
+            + HOLISTIC_WEIGHT_EXPERIENCE
+            + HOLISTIC_WEIGHT_SKILLS
+            + HOLISTIC_WEIGHT_EDUCATION
+        )
+        holistic_semantic_score = round(
+            (
+                HOLISTIC_WEIGHT_REQUIREMENTS * req_score_val
+                + HOLISTIC_WEIGHT_EXPERIENCE * experience_score
+                + HOLISTIC_WEIGHT_SKILLS * skills_score
+                + HOLISTIC_WEIGHT_EDUCATION * education_score
+            )
+            / non_title_total,
+            1,
+        )
+
     return {
+        "requirement_score": req_score_val,
         "skills_score": skills_score,
         "experience_score": experience_score,
+        "education_score": education_score,
         "title_score": title_score,
+        "semantic_score": holistic_semantic_score,
         "matched_skills": matched_skills,
+        "education_qualified": edu_eval["education_qualified"],
+        "edu_deficit": edu_eval["edu_deficit"],
+        "edu_multiplier": edu_eval["edu_multiplier"],
+        "edu_penalty_pct": edu_eval["edu_penalty_pct"],
+        "edu_field_sim": edu_eval["edu_field_sim"],
+        "resume_education": edu_eval["resume_edu_label"],
+        "required_education": req_edu_label,
     }
 
 
@@ -1219,67 +1524,79 @@ def _extract_semantic_score(result):
 
 
 def match_resume_to_job(parsed_resume, job_description, job_title=None):
-    """Main entry point. Returns a match score, explanation, and breakdown."""
+    """
+    Main entry point. Evaluates the entire resume (Requirements, Experience,
+    Skills, Education, Role Title, and O*NET Ontology). Never excludes a job
+    based on education; instead applies a drastic multiplicative penalty when
+    req_edu_level > resume_edu_level.
+    """
     req_edu_level, req_edu_label = detect_required_education(job_description, job_title)
     precomputed = precompute_resume_embeddings(parsed_resume)
 
-    if req_edu_level > 0 and precomputed["edu_level"] < req_edu_level:
-        return {
-            "match_score": 0.0,
-            "comment": f"Not matched — this role requires {req_edu_label}.",
-            "breakdown": {"skills_score": 0.0, "experience_score": 0.0, "title_score": 0.0, "matched_skills": [],
-                          "semantic_score": 0.0, "ontology_score": None, "ontology_links": [],
-                          "ontology_confidence": 0.0},
-            "education_qualified": False,
-            "required_education": req_edu_label,
-        }
-
     expanded_description = expand_job_description_with_occupation(job_title, job_description)
-    use_edu = req_edu_level > 0
-    segments = precomputed["resume_segments_with_edu"] if use_edu else precomputed["resume_segments"]
-    seg_emb = precomputed["segment_embeddings_with_edu"] if use_edu else precomputed["segment_embeddings"]
+    segments = precomputed["resume_segments_with_edu"]
+    seg_emb = precomputed["segment_embeddings_with_edu"]
 
-    semantic_score = _extract_semantic_score(compute_semantic_match_score(
+    requirement_score = float(_extract_semantic_score(compute_semantic_match_score(
         segments,
         expanded_description,
         precomputed_segment_embeddings=seg_emb
-    ))
+    )))
+    breakdown = compute_breakdown_scores(
+        parsed_resume,
+        expanded_description,
+        job_title,
+        precomputed_resume=precomputed,
+        req_edu_level=req_edu_level,
+        req_edu_label=req_edu_label,
+        requirement_score=requirement_score,
+    )
+    holistic_semantic_score = float(breakdown["semantic_score"])  # type: ignore[arg-type]
+
     ontology_score, ontology_links, ontology_confidence = compute_ontology_score(
         precomputed["ontology_concepts"], extract_job_concepts(expanded_description)
     )
-    score = fuse_scores(semantic_score, ontology_score, ontology_confidence)
-    comment, _matched = generate_match_comment(score, precomputed["skills"], expanded_description)
-    comment += _ontology_comment(ontology_links)
-    breakdown = compute_breakdown_scores(
-        parsed_resume, expanded_description, job_title, precomputed_resume=precomputed
+    pre_penalty_score = fuse_scores(holistic_semantic_score, ontology_score, ontology_confidence)
+    edu_multiplier = float(breakdown.get("edu_multiplier") or 1.0)  # type: ignore[arg-type]
+    final_score = round(pre_penalty_score * edu_multiplier, 1)
+
+    edu_eval_summary = {
+        "education_qualified": breakdown.get("education_qualified", True),
+        "req_edu_label": req_edu_label,
+        "resume_edu_label": breakdown.get("resume_education"),
+        "edu_penalty_pct": breakdown.get("edu_penalty_pct", 0.0),
+    }
+    comment, _matched = generate_match_comment(
+        final_score, precomputed["skills"], expanded_description, edu_eval=edu_eval_summary
     )
-    breakdown["semantic_score"] = semantic_score
+    comment += _ontology_comment(ontology_links)
+
+    breakdown["pre_penalty_score"] = pre_penalty_score
     breakdown["ontology_score"] = ontology_score
     breakdown["ontology_links"] = ontology_links
     breakdown["ontology_confidence"] = ontology_confidence
 
     return {
-        "match_score": score,
+        "match_score": final_score,
         "comment": comment,
         "breakdown": breakdown,
-        "education_qualified": True,
+        "education_qualified": bool(breakdown.get("education_qualified", True)),
         "required_education": req_edu_label,
     }
 
 
 def rank_jobs_for_resume(parsed_resume, job_listings):
     """
-    Ranks a list of job listings against a resume by match score.
-    Uses pre-computed resume embeddings and cached JD embeddings for high performance.
-    Jobs that require a higher education level than the resume has are excluded,
-    and jobs that require a degree include the resume's Education section in scoring.
+    Ranks a list of job listings against a resume using holistic multi-pillar
+    matching (Requirements + Experience + Skills + Education + Role Title + O*NET Ontology).
+    All jobs are included in the matches:
+      - Jobs without an education requirement (req_edu_level == 0) receive no penalty.
+      - Jobs where req_edu_level > resume_edu_level receive a drastic multiplicative
+        penalty (0.45 ** deficit) rather than being excluded.
     """
     precomputed = precompute_resume_embeddings(parsed_resume)
-    resume_segments = precomputed["resume_segments"]
-    segment_emb = precomputed["segment_embeddings"]
     resume_segments_with_edu = precomputed["resume_segments_with_edu"]
     segment_emb_with_edu = precomputed["segment_embeddings_with_edu"]
-    resume_edu_level = precomputed["edu_level"]
     skills = precomputed["skills"]
 
     results = []
@@ -1288,35 +1605,45 @@ def rank_jobs_for_resume(parsed_resume, job_listings):
         req_edu_level, req_edu_label = detect_required_education(
             job.get("description", ""), job.get("title", "")
         )
-        # Exclude jobs requiring a higher education level than the candidate has
-        if req_edu_level > 0 and resume_edu_level < req_edu_level:
-            continue
-
         expanded_description = expand_job_description_with_occupation(
             job.get("title"), job["description"]
         )
-        # Include education segments only when the job listing requires a degree
-        use_edu = req_edu_level > 0
-        semantic_score = _extract_semantic_score(compute_semantic_match_score(
-            resume_segments_with_edu if use_edu else resume_segments,
+
+        requirement_score = float(_extract_semantic_score(compute_semantic_match_score(
+            resume_segments_with_edu,
             expanded_description,
-            precomputed_segment_embeddings=(segment_emb_with_edu if use_edu else segment_emb)
-        ))
-        ontology_score, ontology_links, ontology_confidence = compute_ontology_score(
-            precomputed["ontology_concepts"], extract_job_concepts(expanded_description)
-        )
-        score = fuse_scores(semantic_score, ontology_score, ontology_confidence)
-        comment, _matched = generate_match_comment(
-            score, skills, expanded_description
-        )
-        comment += _ontology_comment(ontology_links)
+            precomputed_segment_embeddings=segment_emb_with_edu,
+        )))
         breakdown = compute_breakdown_scores(
             parsed_resume,
             expanded_description,
             job.get("title"),
-            precomputed_resume=precomputed
+            precomputed_resume=precomputed,
+            req_edu_level=req_edu_level,
+            req_edu_label=req_edu_label,
+            requirement_score=requirement_score,
         )
-        breakdown["semantic_score"] = semantic_score
+        holistic_semantic_score = float(breakdown["semantic_score"])  # type: ignore[arg-type]
+
+        ontology_score, ontology_links, ontology_confidence = compute_ontology_score(
+            precomputed["ontology_concepts"], extract_job_concepts(expanded_description)
+        )
+        pre_penalty_score = fuse_scores(holistic_semantic_score, ontology_score, ontology_confidence)
+        edu_multiplier = float(breakdown.get("edu_multiplier") or 1.0)  # type: ignore[arg-type]
+        score = round(pre_penalty_score * edu_multiplier, 1)
+
+        edu_eval_summary = {
+            "education_qualified": breakdown.get("education_qualified", True),
+            "req_edu_label": req_edu_label,
+            "resume_edu_label": breakdown.get("resume_education"),
+            "edu_penalty_pct": breakdown.get("edu_penalty_pct", 0.0),
+        }
+        comment, _matched = generate_match_comment(
+            score, skills, expanded_description, edu_eval=edu_eval_summary
+        )
+        comment += _ontology_comment(ontology_links)
+
+        breakdown["pre_penalty_score"] = pre_penalty_score
         breakdown["ontology_score"] = ontology_score
         breakdown["ontology_links"] = ontology_links
         breakdown["ontology_confidence"] = ontology_confidence
@@ -1325,6 +1652,7 @@ def rank_jobs_for_resume(parsed_resume, job_listings):
             "match_score": score,
             "comment": comment,
             "breakdown": breakdown,
+            "education_qualified": bool(breakdown.get("education_qualified", True)),
             "required_education": req_edu_label,
         })
 

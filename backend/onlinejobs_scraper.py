@@ -171,12 +171,30 @@ def _parse_job_detail(url):
     }
 
 
+def _query_candidates(query):
+    """
+    Full query first, then broader 2-word fallbacks if a 3-word O*NET title
+    returns no matches on OnlineJobs.ph's keyword search.
+    """
+    words = (query or "").strip().split()
+    full = " ".join(words)
+    candidates = [full]
+    if len(words) >= 3:
+        candidates.append(f"{words[0]} {words[-1]}")
+        candidates.append(" ".join(words[-2:]))
+        candidates.append(" ".join(words[:2]))
+    return [c for i, c in enumerate(candidates) if c and c not in candidates[:i]]
+
+
 def search_jobs(query, max_results=10):
     """Searches OnlineJobs.ph and returns standard job dicts."""
-    search_url = SEARCH_URL_TEMPLATE.format(query=quote(query))
-    search_soup = _get_soup(search_url)
-
-    detail_urls = _find_job_detail_links(search_soup, max_results)
+    detail_urls = []
+    for candidate in _query_candidates(query):
+        search_url = SEARCH_URL_TEMPLATE.format(query=quote(candidate))
+        search_soup = _get_soup(search_url)
+        detail_urls = _find_job_detail_links(search_soup, max_results)
+        if detail_urls:
+            break
     if not detail_urls:
         return []
 

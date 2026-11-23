@@ -184,13 +184,33 @@ def _sanitize_query(query):
     return query
 
 
+def _query_candidates(query):
+    """
+    Generates fallback search queries from specific to broad so PhilJobNet's
+    keyword search still returns relevant listings when a 3-word O*NET title
+    is too narrow.
+    """
+    clean = _sanitize_query(query)
+    words = clean.split()
+    candidates = [clean]
+    if len(words) >= 3:
+        # Try first+last word (e.g. "Data Management Specialist" -> "Data Specialist")
+        # and last 2 words (e.g. "Computer Support Specialist" -> "Support Specialist")
+        candidates.append(f"{words[0]} {words[-1]}")
+        candidates.append(" ".join(words[-2:]))
+        candidates.append(" ".join(words[:2]))
+    return [c for i, c in enumerate(candidates) if c and c not in candidates[:i]]
+
+
 def search_jobs(query, max_results=10):
     """Searches PhilJobNet and returns standard job dicts."""
-    clean_query = _sanitize_query(query)
-    search_url = SEARCH_URL_TEMPLATE.format(query=quote(clean_query))
-    search_soup = _get_soup(search_url)
-
-    detail_urls = _find_job_detail_links(search_soup, max_results)
+    detail_urls = []
+    for candidate in _query_candidates(query):
+        search_url = SEARCH_URL_TEMPLATE.format(query=quote(candidate))
+        search_soup = _get_soup(search_url)
+        detail_urls = _find_job_detail_links(search_soup, max_results)
+        if detail_urls:
+            break
     if not detail_urls:
         return []
 

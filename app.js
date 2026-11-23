@@ -748,6 +748,7 @@ function showMatchDetail(match) {
   const dims = [
     { fillId: 'bd-skills-fill', pctId: 'bd-skills-pct', value: bd?.skills_score },
     { fillId: 'bd-exp-fill', pctId: 'bd-exp-pct', value: bd?.experience_score },
+    { fillId: 'bd-edu-fill', pctId: 'bd-edu-pct', value: bd?.education_score },
     { fillId: 'bd-title-fill', pctId: 'bd-title-pct', value: bd?.title_score },
     { fillId: 'bd-onto-fill', pctId: 'bd-onto-pct', value: bd?.ontology_score },
   ];
