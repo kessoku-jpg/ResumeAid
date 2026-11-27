@@ -102,8 +102,29 @@ def clean_text(text):
 # instead of only recognizing words we hardcoded in advance.
 # ---------------------------------------------------------------------
 
+# Recognized section header keywords. A short capitalized line is only treated
+# as a new top-level section header if it contains one of these section roots
+# (and contains no digits/years or pipes), preventing job titles ("Senior Executive"),
+# dates ("June 2012"), degree honors ("Cum Laude"), or single skills ("Dependable")
+# from falsely splitting Experience, Education, or Skills sections.
+SECTION_HEADER_INDICATORS = (
+    "education", "academic", "school", "scholastic",
+    "experience", "employment", "work history", "career", "professional background",
+    "project", "portfolio",
+    "skill", "competenc", "highlight", "expertise", "proficienc",
+    "qualification", "technical", "tool", "technolog", "tech stack",
+    "summary", "objective", "profile", "overview", "about",
+    "certificat", "licens", "training", "course",
+    "accomplishment", "achievement", "award", "honor",
+    "affiliation", "membership", "organization",
+    "language", "interest", "hobb", "activit", "volunteer",
+    "leadership", "publication", "reference", "additional", "personal",
+    "military",
+)
+
+
 def is_likely_header(line):
-    """Identifies potential section headers based on text formatting patterns."""
+    """Identifies top-level resume section headers based on formatting and section keywords."""
     stripped = line.strip()
 
     if not stripped:
@@ -113,37 +134,31 @@ def is_likely_header(line):
     if stripped.startswith(("-", "•", "*", "◦", "‣")):
         return False
 
-    # A comma-separated list ("Python, Java, C++") is content, not a
-    # header — real section headers essentially never contain a comma.
-    # Found via a real bug: a capitalized skills list like this one
-    # passed the Title Case check below and got misdetected as its
-    # own header, splitting it away from the actual "Skills" section
-    # and leaving that section empty.
-    if "," in stripped:
+    # Commas, pipes, semicolons, or digits/years indicate content lines
+    # (e.g., "Python, Java", "Capstone Project | 2026", "June 2012", "Diploma : 04/2020")
+    if any(ch in stripped for ch in (",", "|", ";")) or re.search(r"\d", stripped):
         return False
 
     # Headers are short. Long lines are sentences/descriptions.
-    if len(stripped) > 40:
+    if len(stripped) > 42:
         return False
 
     words = stripped.split()
     if len(words) == 0 or len(words) > 5:
         return False
 
-    # Headers don't usually end a sentence with . or , (a trailing colon
-    # is fine and common, e.g. "Technical Skills:")
     if stripped.endswith((".", ",")):
         return False
 
-    # Strip a trailing colon before checking the casing pattern
     check_text = stripped.rstrip(":").strip()
+    check_lower = check_text.lower()
 
-    # Accept ALL CAPS headers ("EDUCATION") or Title Case headers
-    # ("Work Experience"). str.isupper()/.istitle() are built-in
-    # Python string methods that check capitalization patterns.
+    if not any(ind in check_lower for ind in SECTION_HEADER_INDICATORS):
+        return False
+
     if check_text.isupper() and len(check_text) > 1:
         return True
-    if check_text.istitle():
+    if check_text.istitle() or stripped.endswith(":"):
         return True
 
     return False
@@ -160,24 +175,25 @@ def split_into_sections(text):
         stripped = line.strip()
 
         if is_likely_header(stripped):
-            # Use the header text itself (lowercased, colon stripped) as the
-            # section name, e.g. "Work Experience:" -> "work experience"
             current_section = stripped.rstrip(":").strip().lower()
             sections.setdefault(current_section, [])
         else:
             sections[current_section].append(line)
 
-    # Convert each list of lines back into a single block of text
     return {section: "\n".join(lines_).strip() for section, lines_ in sections.items()}
 
 
 def find_section(sections, *keywords):
-    """Finds and returns the content of the first matching section keyword."""
+    """Finds and concatenates all non-empty sections matching any of the given keywords."""
+    matched_blocks = []
     for name, content in sections.items():
+        if not content or not content.strip():
+            continue
         for keyword in keywords:
             if keyword in name:
-                return content
-    return ""
+                matched_blocks.append(content.strip())
+                break
+    return "\n".join(matched_blocks)
 
 
 # ---------------------------------------------------------------------
@@ -201,10 +217,11 @@ def extract_entities(text):
 
 
 def extract_skills(text, sections):
-    """Extracts skills from dedicated sections and inline text."""
+    """Extracts skills from dedicated skill/highlight sections and inline text."""
     skills_section = find_section(
         sections, "skills", "technical skills", "tech stack",
-        "core competencies", "competencies", "tools"
+        "core competencies", "competencies", "tools",
+        "highlights", "skill highlights", "qualifications", "expertise"
     )
 
     explicit_skills = _split_into_items(skills_section) if skills_section else []
@@ -383,8 +400,11 @@ def parse_resume(filepath):
         "inline_skills": inline_skills,
         "organizations_mentioned": entities["orgs"],
         "dates_mentioned": entities["dates"],
-        "education": find_section(sections, "education"),
-        "experience": find_section(sections, "experience", "employment", "work history"),
+        "education": find_section(sections, "education", "academic"),
+        "experience": (
+            find_section(sections, "experience", "employment", "work history", "career")
+            or find_section(sections, "project", "accomplishment", "achievement")
+        ),
         "detected_section_names": list(sections.keys()),
         "raw_sections": sections,
     }

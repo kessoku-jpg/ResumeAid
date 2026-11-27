@@ -534,15 +534,23 @@ def run_pipeline(resume_filepath, job_listings=None, search_query=None, country=
         print()
         print_report(resume_filepath, issues, suggestions, suggested_skills)
 
-        if not parsed_resume.get("explicit_skills") and suggested_skills:
-            parsed_resume["explicit_skills"] = suggested_skills
+        if len(parsed_resume.get("explicit_skills") or []) < 5 and suggested_skills:
+            existing_explicit = list(parsed_resume.get("explicit_skills") or [])
+            existing_exp_lower = {s.lower() for s in existing_explicit}
+            for skill in suggested_skills:
+                if skill.lower() not in existing_exp_lower:
+                    existing_explicit.append(skill)
+                    existing_exp_lower.add(skill.lower())
+                if len(existing_explicit) >= 15:
+                    break
+            parsed_resume["explicit_skills"] = existing_explicit
             # Keep the display "skills" list consistent too, without duplicating
             existing_lower = {s.lower() for s in parsed_resume.get("skills", [])}
-            for skill in suggested_skills:
+            for skill in existing_explicit:
                 if skill.lower() not in existing_lower:
                     parsed_resume.setdefault("skills", []).append(skill)
-            logger.info("Auto-applied %d suggested skill(s) for this matching run "
-                        "(the resume file itself is unchanged).", len(suggested_skills))
+            logger.info("Auto-applied suggested skill(s) for this matching run "
+                        "(the resume file itself is unchanged).")
 
     return _search_and_rank(
         parsed_resume, health_check, job_listings, search_query, country, source, force_refresh,

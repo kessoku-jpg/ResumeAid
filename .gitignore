@@ -41,3 +41,7 @@ onet/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Defense presentation slides & paper diagrams
+RESUMEAID_DEFENSE_SLIDES.html
+diagrams/

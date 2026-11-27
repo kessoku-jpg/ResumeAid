@@ -1,4 +1,4 @@
-# ResumeAid — Holistic Semantic & O*NET Ontology Resume-to-Job Matching System
+# ResumeAid: An AI-Powered Resume Screening and Job Matching System Using NLP and Semantic Matching
 
 ResumeAid is a full-stack semantic resume-to-job matching platform built for Filipino and international job seekers. Instead of relying on brittle keyword or substring overlap, ResumeAid evaluates the **entire candidate profile**—**Work Experience**, **Skills**, **Education**, **Role Title**, **Granular Job Requirements**, and **O\*NET 31.0 Hierarchical Ontology concepts**—using dense vector embeddings (`sentence-transformers/all-MiniLM-L6-v2`) fused with Wu-Palmer Lowest Common Ancestor (LCA) taxonomy similarity.
 
@@ -47,22 +47,22 @@ flowchart TD
    - On profile edit (`POST /api/rematch`), the user's edited JSON profile (`name`, `email`, `phone`, `skills`, `experience`, `education`) bypasses file parsing via `profile_to_parsed_resume()` and re-ranks jobs directly.
 2. **Parsing (`resume_parser.py`):**
    - Extracts text via `pdfplumber` (for PDFs, including multi-column layout handling) or `python-docx` (for DOCX paragraphs and tables).
-   - Splits the resume into structured sections (`skills`, `experience`, `education`, `certifications`, `projects`, `summary`, etc.) using multi-word header regexes.
+   - Splits the resume into structured sections (`skills`, `experience`, `education`, `certifications`, `projects`, `summary`, etc.) using `SECTION_HEADER_INDICATORS`.
    - Extracts contact metadata (`name` via header heuristics + spaCy `en_core_web_sm` `PERSON` NER, `email`, `phone`).
-   - Separates **high-confidence explicit skills** (`explicit_skills` from the dedicated Skills section) from **low-confidence inline mentions** (`inline_skills` spotted in experience/education prose).
+   - Separates **high-confidence explicit skills** (`explicit_skills` from dedicated Skills/Highlights sections) from **low-confidence inline mentions** (`inline_skills` spotted in experience/education prose).
 3. **Diagnostics & Auto-Enrichment (`resume_improver.py`):**
-   - Evaluates a 6-item completeness checklist (`name`, `email`, `phone`, `skills`, `experience`, `education`).
+   - Evaluates a 5-item completeness checklist (`contact`, `skills`, `experience`, `education`, `length`).
    - Scans raw resume text against 9,470 terms from `skill_tree.json` to surface `suggested_skills` (skills mentioned in experience/projects that the candidate forgot to list in their Skills section).
-   - If the resume has no explicit Skills section, `run_pipeline()` temporarily auto-applies `suggested_skills` for that matching run without altering the original file.
+   - If the resume has fewer than 5 explicit skills, `run_pipeline()` temporarily supplements `explicit_skills` with `suggested_skills` (up to 15 items) for that matching run without altering the original file.
 4. **Two-Stage Occupation Query Inference (`matching_engine.py` $\to$ `infer_job_title()`):**
-   - **Stage 3a:** Encodes all resume segments (Skills + Experience + Education + Other sections) into a holistic 384-d vector and compares it against **1,016 O\*NET SOC occupation profile embeddings** (`title + top occupational skills`).
-   - **Stage 3b:** Once the best O\*NET SOC code is selected (if $\cos \ge 0.25$), selects the closest concise (2–3 word), real-world searchable job title for that SOC from **55,127 O\*NET occupation/alternate titles**, stripping bureaucratic Census qualifiers (e.g., *"All Other"*, *"Except"*).
+   - **Stage 3a:** Encodes a truncation-proof holistic 384-d resume vector (`_build_holistic_resume_query_embedding()`, placing Summary, Experience, and Education ahead of skill lists) and compares it against **1,016 O\*NET SOC occupation profile embeddings** (`title + top occupational skills`).
+   - **Stage 3b:** Once the best O\*NET SOC code is selected (if $\cos \ge 0.25$), selects the closest concise (2–3 word), real-world searchable job title for that SOC from **55,283 O\*NET occupation/alternate titles**, stripping bureaucratic Census qualifiers (e.g., *"All Other"*, *"Except"*).
    - Falls back to the top O\*NET-mapped resume skills if occupation confidence is below `0.25`.
-5. **Parallel Job Scraping & Caching (`pipeline.py`, `job_cache.py`, scrapers):**
-   - Checks `backend/job_cache.db` (SQLite with WAL mode, 6-hour TTL) per source (`philjobnet`, `onlinejobs`, `adzuna`, `jsearch`).
+5. **Parallel Job Scraping & Caching (`pipeline.py`, `job_cache.py`, `job_attributes.py`, scrapers):**
+   - Checks `backend/.cache/job_cache.sqlite3` (SQLite with WAL mode, 12-hour default TTL) per source (`philjobnet`, `onlinejobs`, `adzuna`, `jsearch`).
    - Missing or refreshed sources are scraped concurrently via `ThreadPoolExecutor`.
    - All scrapers implement **automatic 2-word fallback query broadening**: if a 3+ word inferred query returns 0 results, they retry with the first 2 core words.
-   - Listings are normalized (work mode, employment type, ISO date, and monthly PHP salary conversion via `salary_parser.py`) and deduplicated by URL and `(title, company)`.
+   - Listings are normalized (work mode, employment type, ISO date, and monthly PHP salary conversion via `job_attributes.py`) and deduplicated by URL and `(title, company)`.
 6. **Holistic Multi-Pillar + O\*NET Ontology Matching (`matching_engine.py`):**
    - Pre-computes all resume embeddings once per session (`precompute_resume_embeddings()`).
    - Enriches each job description with O\*NET occupational skills when the job title matches an O\*NET occupation ($\cos \ge 0.55$).
@@ -87,13 +87,16 @@ ResumeAid/
 │   ├── philjobnet_scraper.py            # Live scraper for PhilJobNet (philjobnet.gov.ph)
 │   ├── onlinejobs_scraper.py            # Live scraper for OnlineJobs.ph (onlinejobs.ph)
 │   ├── jsearch_scraper.py               # RapidAPI JSearch client (Google for Jobs aggregator; active for PH searches)
-│   ├── job_scraper.py                   # Adzuna REST API client (15 countries) + listing metadata normalizer
-│   ├── salary_parser.py                 # Currency/period salary parser & monthly PHP equivalent converter
-│   ├── job_cache.py                     # Thread-safe SQLite WAL job listing cache (6-hour fresh TTL + stale fallback)
+│   ├── job_scraper.py                   # Adzuna REST API client (15 countries)
+│   ├── job_attributes.py                # Currency/period salary parser, monthly PHP converter, work mode & employment type detector
+│   ├── job_cache.py                     # Thread-safe SQLite WAL job listing cache (12-hour default TTL + stale fallback)
+│   ├── build_occupation_profiles.py     # Offline builder that compiles O*NET occupation profiles and title embeddings
 │   ├── skill_tree.json                  # Compiled O*NET 31.0 hierarchical skill ontology (11,620 nodes, 12,188 lookup aliases)
 │   ├── skill_tree_embeddings.pt         # Pre-computed 11,615 x 384 float32 SBERT tensor for all non-domain O*NET nodes
-│   ├── occupation_profiles.json         # Compiled O*NET 31.0 occupation profiles (1,016 SOCs, 55,127 searchable/alternate titles)
-│   ├── job_cache.db                     # Local SQLite database storing cached job listings (auto-created at runtime)
+│   ├── occupation_profiles.json         # Compiled O*NET 31.0 occupation profiles (1,016 SOCs, 55,283 searchable/alternate titles)
+│   ├── occupation_title_embeddings.pt   # Pre-computed 55,283 x 384 float32 SBERT tensor for O*NET occupation titles
+│   ├── occupation_profile_text_embeddings.pt # Pre-computed 1,016 x 384 float32 SBERT tensor for O*NET SOC profiles
+│   ├── .cache/job_cache.sqlite3         # Local SQLite WAL database storing cached job listings (auto-created at runtime)
 │   ├── onet_data/                       # Raw O*NET 31.0 tab-delimited database tables (15 files)
 │   ├── requirements.txt                 # Python dependencies
 │   └── .env.example                     # Template for backend/.env
@@ -329,13 +332,13 @@ Every constant in `backend/matching_engine.py` has been empirically calibrated f
 - **`job_scraper.py`:** Queries the Adzuna API (`https://api.adzuna.com/v1/api/jobs/{country}/search/1`) across 15 supported countries (`gb`, `us`, `au`, `ca`, `de`, `fr`, `in`, `nl`, `nz`, `sg`, `za`, `br`, `pl`, `it`, `at`) and provides shared metadata normalizers (`infer_work_mode`, `infer_employment_type`, `normalize_date`).
 - **2-Word Fallback Broadening:** Every scraper automatically retries with `' '.join(query.split()[:2])` if a 3+ word search query returns 0 listings.
 
-### `backend/salary_parser.py`
-- Parses free-text salary strings (e.g., `"₱25,000 - ₱35,000/month"`, `"$8/hr"`, `"USD 1,200/mo"`) and structured API salary fields into a standardized dictionary with `currency`, `min`, `max`, `period` (`hour`, `day`, `week`, `month`, `year`), `is_estimate`, and approximate **`monthly_php_min` / `monthly_php_max`** so the frontend can filter and sort salaries across different currencies and pay periods.
+### `backend/job_attributes.py`
+- Parses free-text salary strings (e.g., `"₱25,000 - ₱35,000/month"`, `"$8/hr"`, `"USD 1,200/mo"`) and structured API salary fields into a standardized dictionary with `currency`, `min`, `max`, `period` (`hour`, `day`, `week`, `month`, `year`), `is_estimate`, and approximate **`monthly_php_min` / `monthly_php_max`**, and normalizes `work_mode`, `employment_type`, and ISO `posted_at` dates.
 
 ### `backend/job_cache.py`
-- Stores scraped listings in `backend/job_cache.db` (SQLite with `PRAGMA journal_mode=WAL`).
-- **Cache Key:** `(source_lower, query_lower, country_lower)`.
-- **Freshness TTL:** `21,600` seconds (6 hours). If a live scrape fails or returns 0 results, `get_job_listings()` falls back to stale cached entries (`allow_stale=True`) before falling back to `SAMPLE_JOB_LISTINGS`.
+- Stores scraped listings in `backend/.cache/job_cache.sqlite3` (SQLite with `PRAGMA journal_mode=WAL`).
+- **Cache Key:** `v2:{source_lower}:{query_lower}:{country_lower}`.
+- **Freshness TTL:** `12.0` hours (`DEFAULT_TTL_HOURS`, configurable via `JOB_CACHE_TTL_HOURS`). If a live scrape fails or returns 0 results, `get_job_listings()` falls back to stale cached entries (`allow_stale=True`) before falling back to `SAMPLE_JOB_LISTINGS`.
 
 ---
 
@@ -427,6 +430,7 @@ Every constant in `backend/matching_engine.py` has been empirically calibrated f
 | Method | Endpoint | Content-Type | Description |
 | :---: | :--- | :--- | :--- |
 | `GET` | `/api/health` | `application/json` | Health probe. Returns `{"status": "ok"}`. |
+| `GET` | `/api/session-log` | `text/plain` | Returns or downloads (`?download=1`) the latest computational session log (`logs/latest_session.txt`). |
 | `POST` | `/api/analyze` | `multipart/form-data` | Uploads a PDF/DOCX resume, parses it, runs diagnostics, fetches/caches jobs, ranks matches, and writes a session log. |
 | `POST` | `/api/rematch` | `application/json` | Re-runs query inference, job retrieval (cached), and holistic ranking from an in-browser edited profile without re-uploading the file. |
 
