@@ -44,4 +44,5 @@ Thumbs.db
 
 # Defense presentation slides & paper diagrams
 RESUMEAID_DEFENSE_SLIDES.html
+*.pptx
 diagrams/
