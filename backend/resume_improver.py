@@ -110,17 +110,19 @@ def scan_for_known_skills(text, max_phrase_length=4):
 
 def analyze_parsed_resume(parsed, filepath="resume"):
     """Runs diagnostic checks on a parsed resume dict."""
-    raw_text = extract_text(filepath) if os.path.exists(filepath) else ""
-    cleaned_full_text = clean_text(raw_text) if raw_text else ""
-
-    # Scan only the BODY text — excluding just the "header" bucket
-    # (name/contact block before the first detected section). See
-    # module docstring reasoning above for why this is more permissive
-    # than resume_parser's own _build_body_text.
-    body_text = ""
-    if cleaned_full_text:
-        sections = split_into_sections(cleaned_full_text)
-        body_text = "\n".join(content for name, content in sections.items() if name != "header" and content)
+    # Reuse already-extracted sections (including OCR text on scanned PDFs) when available,
+    # avoiding a redundant second file read and ensuring scanned PDFs still get skill discovery.
+    raw_sections = parsed.get("raw_sections") or {}
+    if raw_sections:
+        body_text = "\n".join(content for name, content in raw_sections.items() if name != "header" and content)
+        cleaned_full_text = "\n".join(content for content in raw_sections.values() if content)
+    else:
+        raw_text = extract_text(filepath) if filepath and os.path.exists(filepath) else ""
+        cleaned_full_text = clean_text(raw_text) if raw_text else ""
+        body_text = ""
+        if cleaned_full_text:
+            sections = split_into_sections(cleaned_full_text)
+            body_text = "\n".join(content for name, content in sections.items() if name != "header" and content)
 
     issues = []
     suggestions = []
@@ -172,7 +174,7 @@ def analyze_parsed_resume(parsed, filepath="resume"):
     # --- Overall length sanity check ---
     if cleaned_full_text:
         word_count = len(cleaned_full_text.split())
-        if word_count < 80:
+        if word_count < 100:
             issues.append(f"Resume text is very short ({word_count} words) — may be a parsing issue or a very sparse resume.")
 
     return issues, suggestions, suggested_skills

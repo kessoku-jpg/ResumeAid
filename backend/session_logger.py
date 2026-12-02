@@ -156,7 +156,7 @@ def format_session_report(
     explicit_skills = parsed_resume.get("explicit_skills") or parsed_resume.get("skills") or []
     inline_skills = parsed_resume.get("inline_skills") or []
 
-    w(f"Candidate Name  : {parsed_resume.get('name') or 'Not detected'}")
+    w(f"Candidate Name  : {'[Redacted for privacy — file deleted]' if parsed_resume.get('name') else 'Not detected'}")
     w(f"Education Level : {edu_label or 'Not specified'} (Gate Level {edu_level}/4)")
     w(f"Sections Found  : {', '.join(parsed_resume.get('detected_section_names') or []) or 'None'}")
     w(f"Explicit Skills : ({len(explicit_skills)}) {', '.join(explicit_skills) if explicit_skills else 'None'}")
@@ -213,11 +213,12 @@ def format_session_report(
     w(_rule("-"))
     w("  (A) Layer 2a — Holistic Multi-Pillar SBERT Semantic Score (all-MiniLM-L6-v2, 384-d):")
     w("      For each job requirement r_i and resume segment s_j:  s_i = max_j cos(r_i, s_j)")
-    w("      S_req        = (0.65 * mean(s_i) + 0.35 * mean(Top3(s_i))) * 100")
-    w("      S_experience = 0.45 * cos(v_exp, v_job) + 0.55 * ReqCoverage(v_exp_bullets, R_job)")
-    w("      S_skills     = 0.45 * cos(v_skills, v_job) + 0.55 * ReqCoverage(v_skill_nodes, R_job)")
+    w("      raw_req      = (0.65 * mean(s_i) + 0.35 * mean(Top3(s_i))) * 100")
+    w("      S_req        = 0.55 * raw_req + 0.45 * HolisticDocSim")
+    w("      S_experience = 0.45 * cos(v_exp, v_job) + 0.35 * ReqCoverage(v_exp_bullets) + 0.20 * HolisticDocSim")
+    w("      S_skills     = 0.40 * cos(v_skills, v_job) + 0.35 * ReqCoverage(v_skill_nodes) + 0.25 * HolisticDocSim")
     w("      S_education  = Academic field cos(v_edu, v_job) blended with qualification attainment")
-    w("      S_title      = cos(v_resume, v_title) * 100")
+    w("      S_title      = 0.65 * cos(v_resume, v_title) + 0.35 * HolisticDocSim")
     w(
         f"      S_semantic   = {me.HOLISTIC_WEIGHT_REQUIREMENTS:.2f}*S_req + "
         f"{me.HOLISTIC_WEIGHT_EXPERIENCE:.2f}*S_experience + "

@@ -183,11 +183,14 @@ def rematch():
 def _build_response(result):
     """Shapes a pipeline result into the JSON both endpoints return."""
     parsed_resume = result["parsed_resume"]
+    explicit_skills = parsed_resume.get("explicit_skills")
     resume_summary = {
         "name": parsed_resume.get("name"),
         "email": parsed_resume.get("email"),
         "phone": parsed_resume.get("phone"),
-        "skills": parsed_resume.get("skills", []),
+        # Send high-confidence explicit_skills (matching what matching_engine.py scores
+        # and what build_checklist() audits) so /api/rematch never promotes noisy inline chunks.
+        "skills": explicit_skills if explicit_skills is not None else parsed_resume.get("skills", []),
         "education": parsed_resume.get("education"),
         "experience": parsed_resume.get("experience"),
     }
@@ -213,12 +216,13 @@ def _build_response(result):
         for job in result["ranked_results"]
     ]
 
+    session_log = result.get("session_log")
     return {
         "resume_summary": resume_summary,
         "health_check": result["health_check"],
         "search_info": result["search_info"],
         "matches": matches,
-        "session_log": result.get("session_log"),
+        "session_log": os.path.basename(session_log) if session_log else None,
     }
 
 

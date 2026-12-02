@@ -88,8 +88,9 @@ def ocr_pdf(filepath):
 # ---------------------------------------------------------------------
 
 def clean_text(text):
-    """Fix unicode quirks and collapse messy whitespace."""
+    """Fix unicode quirks, pdfplumber (cid:N) bullet artifacts, and collapse messy whitespace."""
     text = unicodedata.normalize("NFKD", text)
+    text = re.sub(r'\(cid:\d+\)', '•', text) # unmapped PDF bullet glyphs -> standard bullet
     text = re.sub(r'[ \t]+', ' ', text)      # multiple spaces -> one space
     text = re.sub(r'\n{2,}', '\n', text)     # multiple blank lines -> one
     return text.strip()
@@ -278,6 +279,8 @@ def _split_into_items(section_text):
     items = []
     for raw in raw_items:
         item = raw.strip(" -\t")
+        # Strip leading category prefixes like "Languages: Python" or "Cloud & DevOps: AWS"
+        item = re.sub(r'^[A-Za-z &/\-]{2,28}:\s*', '', item).strip(" -\t")
         if not item:
             continue
         # Skip anything too long/word-heavy to be a single skill —
