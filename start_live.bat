@@ -20,13 +20,30 @@ set "NGROK_EXE=ngrok"
 where ngrok >nul 2>&1
 if not errorlevel 1 goto :pick_python
 
-if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe" set "NGROK_EXE=%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe"
-if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe" goto :pick_python
+if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe" (
+    set "NGROK_EXE=%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe"
+    goto :pick_python
+)
+
+for /d %%D in ("%LOCALAPPDATA%\Microsoft\WinGet\Packages\Ngrok.Ngrok_*") do (
+    if exist "%%~fD\ngrok.exe" (
+        set "NGROK_EXE=%%~fD\ngrok.exe"
+        goto :pick_python
+    )
+)
 
 echo [..] ngrok not found. Installing via winget...
 winget install --id Ngrok.Ngrok --accept-package-agreements --accept-source-agreements
-if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe" set "NGROK_EXE=%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe"
-if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe" goto :pick_python
+if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe" (
+    set "NGROK_EXE=%LOCALAPPDATA%\Microsoft\WinGet\Links\ngrok.exe"
+    goto :pick_python
+)
+for /d %%D in ("%LOCALAPPDATA%\Microsoft\WinGet\Packages\Ngrok.Ngrok_*") do (
+    if exist "%%~fD\ngrok.exe" (
+        set "NGROK_EXE=%%~fD\ngrok.exe"
+        goto :pick_python
+    )
+)
 
 where ngrok >nul 2>&1
 if not errorlevel 1 goto :pick_python
@@ -96,13 +113,22 @@ goto :end
 echo.
 echo  =====================================================================
 echo   [!] ngrok exited with an error.
-echo       If it says "authentication failed" or "authtoken":
-echo       Copy your token from: https://dashboard.ngrok.com/get-started/your-authtoken
+echo       - If it says "ERR_NGROK_334 / endpoint already online":
+echo         Your PC is still running the static domain! Stop start_live.bat
+echo         on your PC first, OR open http://127.0.0.1:%PORT% locally now.
+echo       - If it says "authentication failed" or "authtoken":
+echo         Copy your token from:
+echo         https://dashboard.ngrok.com/get-started/your-authtoken
 echo  =====================================================================
 echo.
+echo  [TIP] Your local backup app is ALREADY LIVE at: http://127.0.0.1:%PORT%
+echo.
 set "NGROK_TOKEN="
-set /p NGROK_TOKEN="Paste your ngrok authtoken here and press Enter: "
-if "%NGROK_TOKEN%"=="" goto :end
+set /p NGROK_TOKEN="Paste ngrok authtoken to save (or press Enter to open local backup): "
+if "%NGROK_TOKEN%"=="" (
+    start "" "http://127.0.0.1:%PORT%"
+    goto :end
+)
 "%NGROK_EXE%" config add-authtoken %NGROK_TOKEN%
 echo.
 echo [OK] Token saved! Restarting tunnel...
