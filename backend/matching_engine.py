@@ -652,11 +652,12 @@ _RESUME_BACHELOR_RE = re.compile(
 _RESUME_UNDERGRAD_MARKER_RE = re.compile(
     r"\b("
     r"undergraduate|college\s+level|currently\s+enrolled|ongoing|in\s+progress|"
+    r"currently\s+(?:a\s+)?(?:full[- ]?time\s+|part[- ]?time\s+)?student|"
     r"expected\s+graduation|expected\s+to\s+graduate|incomplete|"
     r"1st\s+year|2nd\s+year|3rd\s+year|4th\s+year|"
     r"first\s+year|second\s+year|third\s+year|fourth\s+year"
     r")\b|"
-    r"\b20\d{2}\s*[-–—]\s*(?:present|current)\b",
+    r"\b20\d{2}\s*[-–—]\s*(?:present|current|ongoing)\b",
     re.IGNORECASE,
 )
 _RESUME_VOCATIONAL_RE = re.compile(
@@ -694,6 +695,7 @@ _JOB_BACHELOR_REQ_RE = re.compile(
     r"bachelor'?s?(?:\s+degree|\s+of\b)|baccalaureate|b\.s\.\s+in|b\.a\.\s+in|"
     r"bs\s+in\s+[a-z]+|ba\s+in\s+[a-z]+|bs/ba\b|"
     r"college\s+graduate|university\s+graduate|degree\s+holder|college\s+degree|university\s+degree|"
+    r"(?<!associate\s)(?<!associate's\s)(?<!master\s)(?<!master's\s)(?<!doctorate\s)(?<!no\s)degree\s+in\s+[a-z]{2,}|"
     r"4[- ]year\s+(?:college\s+)?(?:course|degree)|four[- ]year\s+(?:college\s+)?(?:course|degree)|"
     r"graduate\s+of\s+(?:any\s+)?(?:a\s+)?(?:4[- ]year|four[- ]year|bachelor|college|bs\b|ba\b|ab\b)|"
     r"(?:accountancy|accounting|finance|business|marketing|engineering|computer\s+science|information\s+technology|"
@@ -719,12 +721,26 @@ def detect_resume_education_level(parsed_resume):
         return EDU_POSTGRAD, EDU_LABELS[EDU_POSTGRAD]
 
     if _RESUME_BACHELOR_RE.search(edu_text):
-        # Check each line: if a bachelor's line is NOT marked as ongoing/undergrad,
-        # the candidate has completed a bachelor's degree.
+        # Check each bachelor's entry together with its immediately following school/date line
+        # (resumes frequently put "Bachelor of Science in CS" on line 1 and "University | 2024-Present" on line 2).
         lines = [ln.strip() for ln in edu_text.split("\n") if ln.strip()]
-        bachelor_lines = [ln for ln in lines if _RESUME_BACHELOR_RE.search(ln)] or [edu_text]
-        if any(not _RESUME_UNDERGRAD_MARKER_RE.search(ln) for ln in bachelor_lines):
+        bachelor_indices = [i for i, ln in enumerate(lines) if _RESUME_BACHELOR_RE.search(ln)]
+        if not bachelor_indices:
+            if _RESUME_UNDERGRAD_MARKER_RE.search(edu_text):
+                return EDU_VOCATIONAL_OR_UNDERGRAD, EDU_LABELS[EDU_VOCATIONAL_OR_UNDERGRAD]
             return EDU_BACHELOR, EDU_LABELS[EDU_BACHELOR]
+
+        for idx in bachelor_indices:
+            entry_window = lines[idx]
+            if idx + 1 < len(lines) and not _RESUME_BACHELOR_RE.search(lines[idx + 1]):
+                entry_window += " " + lines[idx + 1]
+            if not _RESUME_UNDERGRAD_MARKER_RE.search(entry_window):
+                # If there is only a single bachelor entry and an undergrad marker appears
+                # elsewhere in the education block (e.g., "currently a full-time student"),
+                # treat the candidate as a current undergraduate rather than a graduate.
+                if len(bachelor_indices) == 1 and _RESUME_UNDERGRAD_MARKER_RE.search(edu_text):
+                    continue
+                return EDU_BACHELOR, EDU_LABELS[EDU_BACHELOR]
         return EDU_VOCATIONAL_OR_UNDERGRAD, EDU_LABELS[EDU_VOCATIONAL_OR_UNDERGRAD]
 
     if _RESUME_VOCATIONAL_RE.search(edu_text):
